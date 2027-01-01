@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -13,7 +14,7 @@
 #include <windows.h>
 
 PreSetup("MQ2Pets");
-PLUGIN_VERSION(1.0);
+PLUGIN_VERSION(1.1);
 
 namespace
 {
@@ -194,13 +195,221 @@ namespace
 		for (const auto& pet : s_pets) s_petHistory[pet.id] = pet;
 	}
 
+
+	// Read-only observations. A cached absence is never proof that a pet is
+	// unbuffed. Known positive timers survive untargeting.
+	constexpr uint64_t UnknownHoldMs = 60000;
+	struct BuffObservation { uint64_t seen = 0, expires = 0, timerExpires = 0; bool timed = false; };
+	struct PetBuffRecord
+	{
+		int owner = 0;
+		std::string name;
+		uint64_t sampled = 0, completeAt = 0;
+		bool sampledTargeted = false;
+		std::unordered_map<int, BuffObservation> buffs;
+	};
+	std::unordered_map<int, PetBuffRecord> s_buffRecords;
+	struct BuffKey { int pet, spell; };
+	std::vector<BuffKey> s_buffKeys;
+	MQ2Type* s_buffType = nullptr;
+	MQ2Type* s_petBuffType = nullptr;
+
+	bool TrueValue(const std::string& s) { return !_stricmp(s.c_str(), "TRUE") || s == "1"; }
+	std::string SpawnExpr(int id) { return "Spawn[id " + std::to_string(id) + "]"; }
+	int ExactId(const char* index)
+	{
+		if (!index || !*index) return 0;
+		for (const char* p = index; *p; ++p) if (*p < '0' || *p > '9') return 0;
+		try { return std::stoi(index); } catch (...) { return 0; }
+	}
+	int SpellId(const char* index)
+	{
+		int id = ExactId(index);
+		if (id > 0) return id;
+		return index && *index ? EvalInt("Spell[" + std::string(index) + "].ID") : 0;
+	}
+	PetBuffRecord* ReadPetBuffs(int id)
+	{
+		if (id <= 0 || GetGameState() != GAMESTATE_INGAME || !pLocalPlayer) return nullptr;
+		const auto base = SpawnExpr(id);
+		const int owner = EvalInt(base + ".Master.ID");
+		const auto name = EvalString(base + ".CleanName");
+		if (owner <= 0 || name.empty() || EvalInt(base + ".ID") != id || EvalInt(base + ".PctHPs") <= 0)
+		{
+			s_buffRecords.erase(id);
+			return nullptr;
+		}
+		auto& rec = s_buffRecords[id];
+		if (rec.owner != owner || rec.name != name) { rec = {}; rec.owner = owner; rec.name = name; }
+		const auto now = NowMs();
+		const bool targeted = EvalInt("Target.ID") == id && TrueValue(EvalString("Target.BuffsPopulated"));
+		if (rec.sampled && now - rec.sampled < 1000 && (!targeted || rec.sampledTargeted)) return &rec;
+		rec.sampled = now;
+		rec.sampledTargeted = targeted;
+		for (auto it = rec.buffs.begin(); it != rec.buffs.end();)
+			if (it->second.expires <= now) it = rec.buffs.erase(it); else ++it;
+		auto observe = [&](int spell, float seconds, float age)
+		{
+			if (spell <= 0 || !std::isfinite(age) || age < 0 || age >= 3) return;
+			const uint64_t seen = now - static_cast<uint64_t>(age * 1000);
+			const bool timed = std::isfinite(seconds) && seconds > 0 && seconds <= 604800;
+			const uint64_t expires = seen + UnknownHoldMs;
+			const uint64_t timerExpires = timed ? now + static_cast<uint64_t>(seconds * 1000) : 0;
+			auto old = rec.buffs.find(spell);
+			// An unavailable timer must not replace an unexpired known timer.
+			if (!timed && old != rec.buffs.end() && old->second.timed && old->second.expires > now)
+			{
+				old->second.seen = seen;
+				old->second.expires = expires;
+				return;
+			}
+			rec.buffs[spell] = { seen, expires, timerExpires, timed };
+		};
+		std::unordered_set<int> found;
+		if (EvalInt("Me.Pet.ID") == id)
+		{
+			for (int slot = 1; slot <= 60; ++slot)
+			{
+				auto n = EvalString("Pet.Buff[" + std::to_string(slot) + "]");
+				if (n.empty() || n == "NONE") continue;
+				int spell = EvalInt("Spell[" + n + "].ID");
+				float seconds = EvalFloat("Pet.BuffDuration[" + std::to_string(slot) + "]", -1) / 1000.0f;
+				observe(spell, seconds, 0);
+				if (spell > 0) found.insert(spell);
+			}
+		}
+		const int count = EvalInt(base + ".CachedBuffCount", -1);
+		bool complete = targeted && count >= 0 && count <= 120;
+		for (int i = 1; i <= count && i <= 120; ++i)
+		{
+			const auto buff = base + ".CachedBuff[*" + std::to_string(i) + "]";
+			const int spell = EvalInt(buff + ".SpellID");
+			auto n = EvalString(buff + ".Name");
+			if (spell <= 0 || n.empty()) { complete = false; continue; }
+			const float age = targeted ? 0 : EvalFloat(buff + ".Staleness.TotalSeconds", -1);
+			float seconds = EvalFloat(base + ".BuffDuration[" + n + "].TotalSeconds", -1);
+			if (seconds <= 0) seconds = EvalFloat(buff + ".Duration.TotalSeconds", -1);
+			observe(spell, seconds, age);
+			found.insert(spell);
+		}
+		if (targeted && !complete) rec.completeAt = 0;
+		if (complete)
+		{
+			rec.completeAt = now;
+			for (auto it = rec.buffs.begin(); it != rec.buffs.end();)
+				if (!found.count(it->first)) it = rec.buffs.erase(it); else ++it;
+		}
+		return &rec;
+	}
+	bool IsComplete(const PetBuffRecord& rec, uint64_t now)
+	{ return rec.completeAt && now - rec.completeAt < 3000; }
+	int SecondsLeft(const BuffObservation& b, uint64_t now)
+	{ return b.timerExpires > now ? static_cast<int>((b.timerExpires - now + 999) / 1000) : 0; }
+	bool IntResult(MQTypeVar& dest, int value)
+	{ dest.Set(value); dest.Type = mq::datatypes::pIntType; return true; }
+	bool StringResult(MQTypeVar& dest, const std::string& value)
+	{
+		if (value.size() >= sizeof(s_tloString)) return false;
+		strcpy_s(s_tloString, value.c_str()); dest.Ptr = s_tloString;
+		dest.Type = mq::datatypes::pStringType; return true;
+	}
+	bool BuffResult(int pet, const char* index, MQTypeVar& dest)
+	{
+		const int spell = SpellId(index);
+		if (spell <= 0 || !ReadPetBuffs(pet)) return false;
+		auto it = std::find_if(s_buffKeys.begin(), s_buffKeys.end(),
+			[&](const BuffKey& k) { return k.pet == pet && k.spell == spell; });
+		int key = static_cast<int>(it - s_buffKeys.begin());
+		if (it == s_buffKeys.end()) s_buffKeys.push_back({pet, spell});
+		dest.Set(key + 1); dest.Type = s_buffType; return true;
+	}
+	class BuffType : public MQ2Type
+	{
+	public:
+		enum Members { Known, Active, Duration, Staleness, SpellID };
+		BuffType() : MQ2Type("MQ2PetsBuff")
+		{ TypeMember(Known); TypeMember(Active); TypeMember(Duration); TypeMember(Staleness); TypeMember(SpellID); }
+		bool GetMember(MQVarPtr var, const char* member, char*, MQTypeVar& dest) override
+		{
+			int key = var.Int - 1;
+			if (key < 0 || static_cast<size_t>(key) >= s_buffKeys.size()) return false;
+			auto k = s_buffKeys[key];
+			auto rec = ReadPetBuffs(k.pet);
+			auto m = FindMember(member);
+			if (!m || !rec) return false;
+			auto now = NowMs();
+			auto it = rec->buffs.find(k.spell);
+			const bool active = it != rec->buffs.end() && it->second.expires > now;
+			const bool known = active || IsComplete(*rec, now);
+			switch (m->ID)
+			{
+			case Known: return IntResult(dest, known ? 1 : 0);
+			case Active: return known && IntResult(dest, active ? 1 : 0);
+			case Duration: return known && IntResult(dest, active ? (it->second.timed ? SecondsLeft(it->second, now) : -1) : 0);
+			case Staleness: return known && IntResult(dest, static_cast<int>((now - (active ? it->second.seen : rec->completeAt)) / 1000));
+			case SpellID: return IntResult(dest, k.spell);
+			default: return false;
+			}
+		}
+	};
+	class PetBuffType : public MQ2Type
+	{
+	public:
+		enum Members { ID, Owner, Buff, BuffCount, Complete, Snapshot };
+		PetBuffType() : MQ2Type("MQ2PetsBuffs")
+		{ TypeMember(ID); TypeMember(Owner); TypeMember(Buff); TypeMember(BuffCount); TypeMember(Complete); TypeMember(Snapshot); }
+		bool GetMember(MQVarPtr var, const char* member, char* index, MQTypeVar& dest) override
+		{
+			int id = var.Int;
+			auto rec = ReadPetBuffs(id);
+			auto m = FindMember(member);
+			if (!rec || !m) return false;
+			auto now = NowMs();
+			switch (m->ID)
+			{
+			case ID: return IntResult(dest, id);
+			case Owner: return StringResult(dest, EvalString(SpawnExpr(id) + ".Master.CleanName"));
+			case Buff: return BuffResult(id, index, dest);
+			case Complete: return IntResult(dest, IsComplete(*rec, now) ? 1 : 0);
+			case BuffCount:
+			{
+				int count = 0;
+				for (const auto& v : rec->buffs) if (v.second.expires > now) ++count;
+				return IntResult(dest, count);
+			}
+			case Snapshot:
+			{
+				// id:duration:age; duration=-1 means positive presence only.
+				std::string snapshot;
+				for (const auto& v : rec->buffs)
+				{
+					if (v.second.expires <= now) continue;
+					if (!snapshot.empty()) snapshot += ",";
+					snapshot += std::to_string(v.first) + ":" +
+						std::to_string(v.second.timed ? SecondsLeft(v.second, now) : -1) + ":" +
+						std::to_string((now - v.second.seen) / 1000);
+				}
+				return StringResult(dest, snapshot.empty() ? "-" : snapshot);
+			}
+			default: return false;
+			}
+		}
+	};
+	bool PetBuffsData(const char* index, MQTypeVar& dest)
+	{
+		const int id = ExactId(index);
+		if (!ReadPetBuffs(id)) return false;
+		dest.Set(id); dest.Type = s_petBuffType; return true;
+	}
+	void ClearBuffs() { s_buffRecords.clear(); s_buffKeys.clear(); }
+
 	class PetType : public MQ2Type
 	{
 	public:
 		enum Members
 		{
 			ID, Name, Class, CasterClass, Level, PctHP, PctMana, MasterID,
-			Distance, X, Y, Z, Master
+			Distance, X, Y, Z, Master, Buff, BuffCount, Owner
 		};
 
 		PetType() : MQ2Type("MQ2PetsPet")
@@ -210,10 +419,10 @@ namespace
 			TypeMember(Level); TypeMember(PctHP); TypeMember(PctMana);
 			TypeMember(Distance); TypeMember(X); TypeMember(Y); TypeMember(Z);
 			TypeMember(MasterID);
-			TypeMember(Master);
+			TypeMember(Master); TypeMember(Buff); TypeMember(BuffCount); TypeMember(Owner);
 		}
 
-		bool GetMember(MQVarPtr var, const char* member, char*, MQTypeVar& dest) override
+		bool GetMember(MQVarPtr var, const char* member, char* index, MQTypeVar& dest) override
 		{
 			// The TLO carries a spawn ID, not a pointer into s_pets.
 			const uint32_t petId = static_cast<uint32_t>(var.Int);
@@ -256,6 +465,16 @@ namespace
 			case Y: dest.Set(pet->y); dest.Type = mq::datatypes::pFloatType; return true;
 			case Z: dest.Set(pet->z); dest.Type = mq::datatypes::pFloatType; return true;
 			case MasterID: dest.Set(pet->masterId); dest.Type = mq::datatypes::pIntType; return true;
+			case Buff: return BuffResult(static_cast<int>(petId), index, dest);
+			case BuffCount:
+			{
+				auto rec = ReadPetBuffs(static_cast<int>(petId));
+				if (!rec) return false;
+				int count = 0;
+				for (const auto& v : rec->buffs) if (v.second.expires > NowMs()) ++count;
+				return IntResult(dest, count);
+			}
+			case Owner: return StringResult(dest, EvalString(SpawnExpr(static_cast<int>(petId)) + ".Master.CleanName"));
 			case Master:
 			{
 				auto* master = GetSpawnByID(pet->masterId);
@@ -457,6 +676,9 @@ namespace
 PLUGIN_API void InitializePlugin()
 {
 	LoadSettings();
+	s_buffType = new BuffType();
+	s_petBuffType = new PetBuffType();
+	AddTopLevelObject("PetBuffs", PetBuffsData);
 	s_petType = new PetType();
 	s_petsType = new PetsType();
 	AddTopLevelObject("Pets", PetsData);
@@ -468,6 +690,10 @@ PLUGIN_API void ShutdownPlugin()
 {
 	RemoveCommand("/pets");
 	RemoveTopLevelObject("Pets");
+	RemoveTopLevelObject("PetBuffs");
+	delete s_petBuffType; s_petBuffType = nullptr;
+	delete s_buffType; s_buffType = nullptr;
+	ClearBuffs();
 	delete s_petsType;
 	delete s_petType;
 	s_petsType = nullptr;
@@ -483,3 +709,7 @@ PLUGIN_API void OnPulse()
 	if (GetGameState() == GAMESTATE_INGAME)
 		RefreshPets();
 }
+
+
+PLUGIN_API void OnZoned() { ClearBuffs(); }
+PLUGIN_API void SetGameState(DWORD state) { if (state != GAMESTATE_INGAME) ClearBuffs(); }
