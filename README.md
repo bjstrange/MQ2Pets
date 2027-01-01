@@ -77,3 +77,21 @@ Fluffy=Necromancer
 ```
 
 `SearchRadius` controls the scan for additional pets and defaults to 150 game units. `RefreshIntervalMs` defaults to 250 ms and has a minimum of 50 ms. Assignments are saved by character name and pet clean name. Use `/pets assign` to save an assignment from in game.
+
+## Pet buff TLO (v1.1 development)
+
+`Pets[selector].Buff[spell ID or exact name]` works for owned pets.
+`PetBuffs[spawn ID]` also accepts other group members' living pets by exact spawn ID, without changing targets.
+
+| Expression | Result |
+| --- | --- |
+| `${PetBuffs[12345].Owner}` | Pet owner's clean name. |
+| `${PetBuffs[12345].Buff[6735].Known}` | 1 for observed presence or recently verified absence, otherwise 0. |
+| `${PetBuffs[12345].Buff[6735].Active}` | 1 for observed present, 0 for verified missing, NULL for unknown. |
+| `${PetBuffs[12345].Buff[6735].Duration}` | Reported remaining seconds, -1 if the timer is unknown; not authoritative on custom servers. |
+| `${PetBuffs[12345].Buff[6735].Staleness}` | Seconds since observation, not since cast. |
+| `${PetBuffs[12345].BuffCount}` | Number of currently retained positive observations (not necessarily a complete buff list). |
+| `${PetBuffs[12345].Complete}` | 1 for a recently populated full target snapshot, otherwise 0. |
+| `${PetBuffs[12345].Snapshot}` | Positive entries as comma-separated spellID:duration:age, or "-" for no observations. |
+
+Positive presence is retained for up to 60 seconds after observation regardless of the custom server's reported duration, or until a verified complete target snapshot contradicts it. The primary pet is read directly; secondary/remote pets depend on whatever buff information the client has received. No TLO changes targets. Triune 3.5-dev.94 can share locally owned pet observations via BoxNet. Build this source against the matching MacroQuest SDK before use; the pre-existing DLL is not updated by this source change.
